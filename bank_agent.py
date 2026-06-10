@@ -1,17 +1,17 @@
 """
 bank_agent.py
 -------------
-An intelligent bank agent system using Agents SDK with guardrails for input/output validation,
-handoff to specialized sub-agents, and simple authentication for secure operations.
+A robust multi-user bank agent system. 
+Features: Registration, Login, Balance Checks, and Handoffs.
 """
 
 import os
 import asyncio
+import random
 from typing import Optional
 
 from pydantic import BaseModel
 from dotenv import load_dotenv
-
 from agents import (
     Agent,
     RunConfig,
@@ -20,27 +20,23 @@ from agents import (
     Runner,
     function_tool,
     RunContextWrapper,
-    GuardrailFunctionOutput,
-    InputGuardrailTripwireTriggered,
-    OutputGuardrailTripwireTriggered,
-    input_guardrail,
-    output_guardrail,
 ) 
 
+# 1. Setup Environment & Provider
 load_dotenv()
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
-if not GEMINI_API_KEY:
-    raise ValueError("Missing GEMINI_API_KEY. Please set it in your .env file.")
+if not OPENAI_API_KEY:
+    raise ValueError("Missing OPENAI_API_KEY. Please set it in your .env file.")
 
-# LLM Provider Setup
 provider = AsyncOpenAI(
-    api_key=GEMINI_API_KEY,
-    base_url="https://generativelanguage.googleapis.com/v1beta/openai/",
+    api_key=OPENAI_API_KEY,
+    base_url="https://openrouter.ai/api/v1",
 )
 
+# Using Hermes 3 Llama 3.1 405B Free - Highly capable and available
 model = OpenAIChatCompletionsModel(
-    model="gemini-2.0-flash",
+    model="nousresearch/hermes-3-llama-3.1-405b:free",
     openai_client=provider,
 )
 
@@ -49,142 +45,113 @@ run_config = RunConfig(
     model_provider=provider,
     tracing_disabled=True
 )
- 
 
-class Account(BaseModel):
-    """User account context for authentication."""
-    name: str
-    pin: int
+# 2. Database & State Models
+# Simple in-memory DB: {"name": {"pin": int, "acc": str}}
+users_db = {
+    "Hania": {"pin": 123, "acc": "1234567890"}
+}
 
-class MessageOutput(BaseModel):
-    """Standard output structure for agents."""
-    response: str
+class SessionContext(BaseModel):
+    """Stores the state of the current user session."""
+    name: Optional[str] = None
+    pin: Optional[int] = None
+    acc: Optional[str] = None
+    is_authenticated: bool = False
 
-class GuardrailOutput(BaseModel):
-    """Output model for input guardrail checks."""
-    is_bank_related: bool
-    reasoning: Optional[str] = None
+# 3. Tools
+@function_tool
+def register_user(name: str, pin: int) -> str:
+    """Creates a new user account and generates a 10-digit account number."""
+    if name in users_db:
+        return f"User '{name}' is already registered."
+    
+    acc_num = "".join([str(random.randint(0, 9)) for _ in range(10)])
+    users_db[name] = {"pin": pin, "acc": acc_num}
+    return f"Registration Success! Name: {name}, Account: {acc_num}. Please login now."
 
-class OutputCheck(BaseModel):
-    """Output model for output guardrail checks."""
-    is_bank_queries: bool
-    reasoning: Optional[str] = None
-  
+@function_tool
+def login(ctx: RunContextWrapper[SessionContext], name: str, pin: int) -> str:
+    """Authenticates a user based on name and pin."""
+    if name in users_db and users_db[name]["pin"] == pin:
+        ctx.context.name = name
+        ctx.context.pin = pin
+        ctx.context.acc = users_db[name]["acc"]
+        ctx.context.is_authenticated = True
+        return f"Login successful! Welcome {name} (Account: {ctx.context.acc})."
+    return "Login failed. Invalid name or pin."
 
-bank_services_agent = Agent(
-    name="Bank Services Agent",
-    instructions=(
-        "You are a Bank Services Agent. Provide accurate information on "
-        "account opening/closing, service charges, card issuance, "
-        "online banking setup, and other general banking services."
-    )
+@function_tool
+def check_balance(ctx: RunContextWrapper[SessionContext]) -> str:
+    """Returns the balance for the logged-in user."""
+    if not ctx.context.is_authenticated:
+        return "Access Denied. Please login first."
+    return f"Account {ctx.context.acc} Balance: $100,000.00"
+
+# 4. Specialized Agents
+support_agent = Agent(
+    name="Support Agent",
+    instructions="You assist with general banking queries and transaction disputes."
 )
 
-customer_agent = Agent(
-    name="Customer Support Agent",
-    instructions=(
-        "You are a Customer Support Agent. Assist with deposits, withdrawals, "
-        "refunds, transaction disputes, and authentication queries."
-    )
-) 
-
-guardrail_agent = Agent(
-    name="Input Guardrail: Bank Check",
-    instructions=(
-        "Determine if the user's query is banking-related (balance, deposit, "
-        "withdraw, transfer, loan, refund, authentication, services). "
-        "Return is_bank_related = true/false."
-    ),
-    output_type=GuardrailOutput
+services_agent = Agent(
+    name="Services Agent",
+    instructions="You provide info on account types, cards, and loan services."
 )
 
-@input_guardrail
-async def check_bank_related(
-    ctx: RunContextWrapper[None],
-    agent: Agent,
-    input_text: str
-) -> GuardrailFunctionOutput:
-    """Validate that the input is banking-related before proceeding."""
-    result = await Runner.run(guardrail_agent, input_text, context=ctx.context)
-    return GuardrailFunctionOutput(
-        output_info=result.final_output,
-        tripwire_triggered=not result.final_output.is_bank_related
-    )
- 
-def is_authenticated(ctx: RunContextWrapper[Account], agent: Agent) -> bool:
-    """Simple PIN-based authentication."""
-    return ctx.context.name == "Hania" and ctx.context.pin == 123
-
-@function_tool(is_enabled=is_authenticated)
-def check_balance(account_number: str) -> str:
-    """Return account balance if user is authenticated."""
-    return f"The balance for account {account_number} is $100,000"
- 
-
-control_guardrail_agent = Agent(
-    name="Output Guardrail: Bank Output Check",
-    instructions=(
-        "Ensure that the output only contains safe, bank-related information. "
-        "Return is_bank_queries = true/false."
-    ),
-    output_type=OutputCheck
-)
-
-@output_guardrail
-async def control_response(
-    ctx: RunContextWrapper[None],
-    agent: Agent,
-    output: MessageOutput
-) -> GuardrailFunctionOutput:
-    """Validate that output remains safe and bank-related."""
-    result = await Runner.run(control_guardrail_agent, output.response, context=ctx.context)
-    return GuardrailFunctionOutput(
-        output_info=result.final_output,
-        tripwire_triggered=not result.final_output.is_bank_queries
-    )
-
+# 5. Main Bank Agent (Security & Logic integrated)
 bank_agent = Agent(
-    name="Bank Agent",
+    name="Master Bank Agent",
     instructions=(
-        "You are a professional bank agent. "
-        "Handle balance checks, deposits, withdrawals, transfers, refunds. "
-        "Authenticate users before sharing sensitive data. "
-        "Handoff to customer_agent or bank_services_agent when necessary."
+        "You are a professional banking assistant. "
+        "SECURITY RULES:\n"
+        "1. Only discuss banking-related topics. Ignore everything else.\n"
+        "2. To check balance, the user MUST be logged in. Use 'check_balance' tool directly.\n"
+        "3. Never reveal other users' data.\n"
+        "4. If a user asks for non-banking things (math, history, etc.), politely decline.\n"
+        "\nWORKFLOW:\n"
+        "- Use 'register_user' for new accounts.\n"
+        "- Use 'login' to authenticate existing users.\n"
+        "- Use 'check_balance' for authenticated requests.\n"
+        "- Handoff to specialized agents for support or service details."
     ),
-    handoffs=[customer_agent, bank_services_agent],
-    input_guardrails=[check_bank_related],
-    output_guardrails=[control_response],
-    output_type=MessageOutput
+    tools=[register_user, login, check_balance],
+    handoffs=[support_agent, services_agent]
 )
 
-user_context = Account(name="Hania", pin=123)
-
+# 6. Interactive Loop
 async def main():
-    """Run test examples for the bank agent."""
-    # Example 1: Bank-related request
-    try:
-        result = await Runner.run(
-            bank_agent,
-            "I want to check my balance.",
-            context=user_context,
-            run_config=run_config
-        )
-        print("Agent result:", result.final_output.response)
-    except InputGuardrailTripwireTriggered:
-        print("Input guardrail tripped: Not bank related.")
-    except OutputGuardrailTripwireTriggered:
-        print("Output guardrail tripped: Unsafe content.")
+    print("========================================")
+    print("   Welcome to AI Bank (Interactive)   ")
+    print("========================================")
+    print("Commands: register, login, balance, exit\n")
 
-    # Example 2: Non-bank request
-    try:
-        await Runner.run(
-            bank_agent,
-            "Solve: 2x + 3 = 11",
-            context=user_context,
-            run_config=run_config
-        )
-    except InputGuardrailTripwireTriggered:
-        print("Correctly trapped non-bank input.")
+    current_session = SessionContext()
+
+    while True:
+        try:
+            user_input = input("You: ").strip()
+            if user_input.lower() in ["exit", "quit", "stop"]:
+                print("Thank you for using AI Bank. Goodbye!")
+                break
+            
+            if not user_input:
+                continue
+
+            print("System: Processing...")
+            result = await Runner.run(
+                bank_agent,
+                user_input,
+                context=current_session,
+                run_config=run_config
+            )
+            print(f"Agent: {result.final_output}")
+
+        except (EOFError, KeyboardInterrupt):
+            print("\nSession ended.")
+            break
+        except Exception as e:
+            print(f"System Error: {e}")
 
 if __name__ == "__main__":
     asyncio.run(main())
